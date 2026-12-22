@@ -4,7 +4,7 @@ Mutation testing for Clojure, Java, Go, TypeScript, Rust, Python, and Swift. One
 
 Clojure follows [clj-mutate](https://github.com/unclebob/clj-mutate). Go follows [mutate4go](https://github.com/unclebob/mutate4go). Java follows [mutate4java](https://github.com/unclebob/mutate4java). TypeScript, Rust, and Python use the same decisions as Java, spelled in that language. Function names and namespaces come from [crapper](https://github.com/unclebob/crapper), which is what uml-viewer joins to `.metrics/crap.edn`.
 
-A mutant is killed when the tests fail or time out. It survives when the tests still pass. A worker that cannot run the tests on the unmutated source is not a kill. That run stops the way a failed baseline does, and the snapshot is left as it was. A site on a line the coverage report does not hit is uncovered and is not run. The score uml-viewer paints is killed / (killed + survived).
+A mutant is killed when the tests fail or time out. It survives when the tests still pass. A worker that cannot run the tests on the unmutated source is not a kill, and tests that never load the worker's copy are not a survival. Such a run stops the way a failed baseline does, and the snapshot is left as it was. A site on a line the coverage report does not hit is uncovered and is not run. The score uml-viewer paints is killed / (killed + survived).
 
 ## Run
 
@@ -31,15 +31,36 @@ The first run of a tree executes every covered mutant. Start with the file you a
 
 Once a snapshot exists, the next run is differential. It reruns survivors and every site in a function whose text changed. Killed mutants in an unchanged function stay killed. `--since-last-run` is that same selection. `--mutate-all` ignores it.
 
-Exit `0` when every executed mutant was killed. Exit `2` when the baseline tests fail, or the unmutated worker cannot run them. Exit `3` when a mutant survives. A failed baseline does not rewrite the snapshot.
+Exit `0` when every executed mutant was killed. Exit `2` when the baseline tests fail, the unmutated worker cannot run them, or the tests do not load the worker's copy. Exit `3` when a mutant survives. A failed baseline does not rewrite the snapshot.
 
 ## Workers
 
 Mutants of one file run at the same time. The default is one worker per core. `--max-workers` sets the cap. The run uses the smaller of that cap, the number of cores, and the number of selected sites. Files are still taken one at a time.
 
-Each worker is a directory under `target/mutation-workers`. The file being mutated is a private copy. A module that reaches that file through a relative import is copied too, so Node resolves the import to the private copy. The rest of the tree is linked. An Xcode project, workspace, or asset catalog is copied: xcodebuild realpaths a project symlink, and actool will not follow a symlinked catalog. The original files stay as they are. The overlay is removed when that file's mutants finish.
+Each worker is a directory under `target/mutation-workers`, and the file being mutated is a private copy. The original files stay as they are. The worker is removed when that file's mutants finish.
 
-The baseline still runs once, in the real tree, before any worker starts. One worker then runs that same command on the unmutated copy. If that fails, the failure is not a kill. The mutant command runs inside the worker, in the same directory it would have used in the real tree, so a relative path such as `src` or `./pkg` refers to the overlay. A copy left under `target/mutator-backup/` by an interrupted older run is restored before a non-scan run.
+For a JavaScript or TypeScript file the worker is a copy of the project, because Node and Vite resolve a module by its real path and a link would lead them back to the original tree. Version control, virtualenvs, and tool caches are left out at any depth, and so are `.next`, `.turbo`, `.nx`, and `.parcel-cache`: they are built from the mutated source, so each worker builds its own. `dist`, `build`, `out`, `coverage`, and `target` are left out at the root only. Below it, a `target` with a `CACHEDIR.TAG` (Cargo's build output) is left out too. Every `node_modules` is a link to the real one. A link that points inside the project points inside the worker. A file or directory that cannot be read is linked instead of copied. `--verbose` prints the time each copy takes.
+
+The copy holds what is under `--root` and nothing above it. In a monorepo, a package that imports `../../b/y` needs `--root` at the root of the monorepo, not at the package. Tests that need the root's `dist` or `.next` have to build it in the test command; tests that skip themselves without it give a different count, and the file stops.
+
+A tool that writes build output of the mutated source under `node_modules`, for example in `node_modules/.cache`, still shares it between the workers and the original project. Point that cache somewhere else in the project.
+
+A workspace package imported by name still resolves through the linked `node_modules` to the original package. Import the mutated file by path or by alias in the tests that should kill its mutants.
+
+Vite refuses to read a package that `setupFiles` names directly through that link, so the unmutated copy fails and the file stops. Import the package from a setup file of the project instead.
+
+For every other language the rest of the tree is linked. An Xcode project, workspace, or asset catalog is copied: xcodebuild realpaths a project symlink, and actool will not follow a symlinked catalog.
+
+The baseline still runs once, in the real tree, before any worker starts. One worker then runs that same command as a control:
+
+1. On the unmutated copy, for every language. It has to pass. A JavaScript or TypeScript run also has to pass the same number of tests as the baseline, when the test runner reports one.
+2. For JavaScript and TypeScript, on a copy that starts with the undefined name `worker_probe`. It has to fail, and `worker_probe` has to be in its output. Otherwise the tests do not load the worker's copy and every mutant would survive, or something hides the error: a check that runs before the tests, a test that catches it, or a test that reads only an exit code.
+
+Both results are printed for JavaScript and TypeScript. When a control fails, no mutant runs and the end of the test output is printed.
+
+A run that is killed leaves its copies under `target/mutation-workers`. Jest and `node --test` find the tests in them, so the baseline fails or counts more tests than the worker. The error names the directory; delete it when no other run is using it.
+
+The mutant command runs inside the worker, in the same directory it would have used in the real tree, so a relative path such as `src` or `./pkg` refers to the worker. A copy left under `target/mutator-backup/` by an interrupted older run is restored before a non-scan run.
 
 ## Snapshot
 
@@ -134,3 +155,5 @@ python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest
 ```
+
+The Vitest test installs the packages locked in `tests/fixtures/vitest-alias` on its first run, which needs npm and a network connection.

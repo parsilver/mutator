@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -24,8 +25,26 @@ class CommandResult:
     output: str
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Vitest and Jest, then node --test, then Mocha, Bun, and Playwright.
+_PASSED = re.compile(
+    r"^\s*(?:Tests:?\s.*?(\d+) passed|[#\u2139] pass (\d+)|(\d+) pass(?:ed|ing)?)\b",
+    re.MULTILINE,
+)
+
+
+def test_count(output: str) -> int | None:
+    """The passed tests a JavaScript runner reports, or None when it says nothing.
+
+    A workspace command prints one total per package, so the totals are added.
+    """
+
+    totals = [int("".join(groups)) for groups in _PASSED.findall(_ANSI.sub("", output))]
+    return sum(totals) if totals else None
+
+
 def _worker_home(cwd: Path) -> Path | None:
-    """The overlay root when cwd is inside target/mutation-workers."""
+    """The worker root when cwd is inside target/mutation-workers."""
 
     for candidate in [cwd, *cwd.parents]:
         parent = candidate.parent

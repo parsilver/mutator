@@ -135,15 +135,16 @@ The default, once a snapshot exists, reruns survivors and sites in functions
 whose text changed. Killed mutants in unchanged functions are kept.
 
 Selected mutants of one file run at the same time, one worker per core unless
---max-workers says otherwise. A worker is a symlink overlay under
-target/mutation-workers with its own copy of the mutated file. The project
-tree is left unchanged. A copy left under target/mutator-backup/ by an
+--max-workers says otherwise. A worker is a directory under
+target/mutation-workers: a copy of the project for JavaScript and TypeScript,
+links around a private copy of the mutated file for other languages. The
+project tree is left unchanged. A copy left under target/mutator-backup/ by an
 interrupted older run is restored before a non-scan run.
 
 Exit codes:
   0  every executed mutant was killed, or there was nothing to run
   1  usage error
-  2  baseline tests failed
+  2  baseline tests failed, or a worker's control run did
   3  at least one mutant survived
 
 Coverage, when it is produced, uses the same commands as crapper:
@@ -550,7 +551,7 @@ def _finish(baseline_failed: bool, survived: bool) -> int:
 
 def _mutate_files(options: Options, root: Path, files: list[Path]) -> int:
     runner = CommandRunner(verbose=options.verbose)
-    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]] = {}
+    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str, int | None]] = {}
     forms = []
     written: list[str] = []
     baseline_failed = False

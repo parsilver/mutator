@@ -9,7 +9,7 @@ from mutator.runner import CommandResult
 from mutator.edn import dumps, loads
 from mutator.functions import form_digests
 from mutator.metrics import snapshot_path
-from mutator.workers import create_workers, delete_tree, importers_of, new_run_dir, worker_count
+from mutator.workers import create_workers, delete_tree, new_run_dir, worker_count
 
 
 class FakeRunner:
@@ -165,6 +165,7 @@ def test_a_failed_baseline_does_not_rewrite_metrics(tmp_path):
         baselines={},
     )
     assert result.baseline_failed
+    assert result.baseline_message.startswith("Baseline failed for src/demo.py")
     assert not snapshot_path(tmp_path, "demo").exists()
 
 
@@ -233,13 +234,10 @@ def test_node_imports_the_worker_copy_through_a_relative_specifier(tmp_path):
         worker = create_workers(base, tmp_path, "src/find.mjs", source.read_bytes(), 1)[0]
         private = worker / "src" / "find.mjs"
         private.write_text('export const value = "worker"\n', encoding="utf-8")
-        for relative in ("src/find.test.mjs", "src/main.mjs", "src/app.test.mjs", "tests/use.mjs"):
+        for relative in ("src/find.test.mjs", "src/main.mjs", "src/notes.mjs", "tests/other.test.mjs"):
             copied = worker / relative
             assert copied.is_file()
             assert not copied.is_symlink()
-        assert (worker / "src" / "notes.mjs").is_symlink()
-        assert not (worker / "tests").is_symlink()
-        assert (worker / "tests" / "other.test.mjs").is_symlink()
         if shutil.which("node"):
             for script in ("src/find.test.mjs", "tests/use.mjs"):
                 completed = subprocess.run(
@@ -323,60 +321,6 @@ def test_workers_can_be_created_twice_and_under_a_missing_directory(tmp_path):
     assert first[0] == second[0]
     assert (second[0] / "src" / "demo.py").read_bytes() == original
     assert source.read_bytes() == original
-
-
-def test_a_module_is_not_listed_as_its_own_importer(tmp_path):
-    source = tmp_path / "src" / "find.mjs"
-    source.parent.mkdir()
-    source.write_text(
-        'import { value } from "./find.mjs";\nexport const value = 1\n',
-        encoding="utf-8",
-    )
-    assert importers_of(tmp_path, "src/find.mjs") == set()
-
-
-def test_importers_keep_queries_hashes_bare_specifiers_and_nesting(tmp_path):
-    source = tmp_path / "src" / "find.mjs"
-    source.parent.mkdir()
-    source.write_text('export const value = "real"\n', encoding="utf-8")
-    plain = tmp_path / "src" / "plain.mjs"
-    plain.write_text('import { value } from "./find";\n', encoding="utf-8")
-    typed = tmp_path / "src" / "typed.mjs"
-    typed.write_text('import { value } from "./find.js";\n', encoding="utf-8")
-    query = tmp_path / "src" / "query.mjs"
-    query.write_text('import { value } from "./find.mjs?raw";\n', encoding="utf-8")
-    hashed = tmp_path / "src" / "hashed.mjs"
-    hashed.write_text('import { value } from "./find.mjs#part";\n', encoding="utf-8")
-    nested = tmp_path / "src" / "nested" / "use.mjs"
-    nested.parent.mkdir()
-    nested.write_text('import { value } from "../find.mjs";\n', encoding="utf-8")
-    escape = tmp_path / "src" / "escape.mjs"
-    escape.write_text('import x from "../../outside.js";\n', encoding="utf-8")
-    git_hook = tmp_path / ".git" / "hook.mjs"
-    git_hook.parent.mkdir()
-    git_hook.write_text('import { value } from "../src/find.mjs";\n', encoding="utf-8")
-    original = source.read_bytes()
-    base = new_run_dir(tmp_path)
-    try:
-        worker = create_workers(base, tmp_path, "src/find.mjs", original, 1)[0]
-        nested_dir = worker / "src" / "nested"
-        assert nested_dir.is_dir() and not nested_dir.is_symlink()
-        for relative in (
-            "src/plain.mjs",
-            "src/typed.mjs",
-            "src/query.mjs",
-            "src/hashed.mjs",
-            "src/nested/use.mjs",
-        ):
-            copied = worker / relative
-            assert copied.is_file()
-            assert not copied.is_symlink()
-        assert not (worker / ".git").exists()
-        assert escape.read_text(encoding="utf-8").startswith("import")
-    finally:
-        delete_tree(base)
-    assert source.read_bytes() == original
-    assert nested.read_text(encoding="utf-8").startswith("import")
 
 
 def test_the_first_backup_creates_a_nested_directory(tmp_path):
