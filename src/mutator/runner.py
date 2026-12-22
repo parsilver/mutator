@@ -44,7 +44,7 @@ def test_count(output: str) -> int | None:
 
 
 def _worker_home(cwd: Path) -> Path | None:
-    """The overlay root when cwd is inside target/mutation-workers."""
+    """The worker root when cwd is inside target/mutation-workers."""
 
     for candidate in [cwd, *cwd.parents]:
         parent = candidate.parent

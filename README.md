@@ -43,6 +43,8 @@ For a JavaScript or TypeScript file the worker is a copy of the project, because
 
 A workspace package imported by name still resolves through the linked `node_modules` to the original package. Import the mutated file by path or by alias in the tests that should kill its mutants.
 
+Vite refuses to read a package that `setupFiles` names directly through that link, so the unmutated copy fails and the file stops. Import the package from a setup file of the project instead.
+
 For every other language the rest of the tree is linked. An Xcode project, workspace, or asset catalog is copied: xcodebuild realpaths a project symlink, and actool will not follow a symlinked catalog.
 
 The baseline still runs once, in the real tree, before any worker starts. One worker then runs that same command as a control:
