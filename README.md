@@ -39,7 +39,11 @@ Mutants of one file run at the same time. The default is one worker per core. `-
 
 Each worker is a directory under `target/mutation-workers`, and the file being mutated is a private copy. The original files stay as they are. The worker is removed when that file's mutants finish.
 
-For a JavaScript or TypeScript file the worker is a copy of the project, because Node and Vite resolve a module by its real path and a link would lead them back to the original tree. Version control, virtualenvs, tool caches, and `target` are left out at any depth. `dist`, `build`, `out`, and `coverage` are left out at the root only. Every `node_modules`, `.next`, `.turbo`, `.nx`, and `.parcel-cache` is a link to the real one. A link that points inside the project points inside the worker. `--verbose` prints the time each copy takes.
+For a JavaScript or TypeScript file the worker is a copy of the project, because Node and Vite resolve a module by its real path and a link would lead them back to the original tree. Version control, virtualenvs, and tool caches are left out at any depth, and so are `.next`, `.turbo`, `.nx`, and `.parcel-cache`: they are built from the mutated source, so each worker builds its own. `dist`, `build`, `out`, `coverage`, and `target` are left out at the root only. Below it, a `target` with a `CACHEDIR.TAG` (Cargo's build output) is left out too. Every `node_modules` is a link to the real one. A link that points inside the project points inside the worker. A file or directory that cannot be read is linked instead of copied. `--verbose` prints the time each copy takes.
+
+The copy holds what is under `--root` and nothing above it. In a monorepo, a package that imports `../../b/y` needs `--root` at the root of the monorepo, not at the package. Tests that need the root's `dist` or `.next` have to build it in the test command; tests that skip themselves without it give a different count, and the file stops.
+
+A tool that writes build output of the mutated source under `node_modules`, for example in `node_modules/.cache`, still shares it between the workers and the original project. Point that cache somewhere else in the project.
 
 A workspace package imported by name still resolves through the linked `node_modules` to the original package. Import the mutated file by path or by alias in the tests that should kill its mutants.
 
@@ -50,9 +54,11 @@ For every other language the rest of the tree is linked. An Xcode project, works
 The baseline still runs once, in the real tree, before any worker starts. One worker then runs that same command as a control:
 
 1. On the unmutated copy, for every language. It has to pass. A JavaScript or TypeScript run also has to pass the same number of tests as the baseline, when the test runner reports one.
-2. For JavaScript and TypeScript, on a copy that starts with the undefined name `worker_probe`. It has to fail, and `worker_probe` has to be in its output. Otherwise the tests do not load the worker's copy, and every mutant would survive.
+2. For JavaScript and TypeScript, on a copy that starts with the undefined name `worker_probe`. It has to fail, and `worker_probe` has to be in its output. Otherwise the tests do not load the worker's copy and every mutant would survive, or something hides the error: a check that runs before the tests, a test that catches it, or a test that reads only an exit code.
 
 Both results are printed for JavaScript and TypeScript. When a control fails, no mutant runs and the end of the test output is printed.
+
+A run that is killed leaves its copies under `target/mutation-workers`. Jest and `node --test` find the tests in them, so the baseline fails or counts more tests than the worker. The error names the directory; delete it when no other run is using it.
 
 The mutant command runs inside the worker, in the same directory it would have used in the real tree, so a relative path such as `src` or `./pkg` refers to the worker. A copy left under `target/mutator-backup/` by an interrupted older run is restored before a non-scan run.
 

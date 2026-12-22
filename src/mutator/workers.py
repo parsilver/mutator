@@ -56,12 +56,17 @@ SKIP_LINK = frozenset(
     }
 )
 
-# Too large to copy, and nothing in them is a mutated source.
-LINKED = frozenset({"node_modules", ".next", ".turbo", ".nx", ".parcel-cache"})
+# Too large to copy. A copied project links it.
+LINKED = "node_modules"
 
-# Build output at the root. Below it, a package's ``dist`` or a module named
-# ``build`` can be what a test imports, so a copied project keeps those.
-_NESTED_SKIP = SKIP_LINK - {"dist", "build", "out", "coverage"}
+# Build output of the mutated source. Through a link, one worker's mutant would
+# reach the other workers and the original tree.
+_BUILD_CACHES = frozenset({".next", ".turbo", ".nx", ".parcel-cache"})
+
+# What a copied project leaves out at its root, and below it. There a package's
+# ``dist`` or a module named ``build`` or ``target`` can be what a test imports.
+_ROOT_SKIP = SKIP_LINK | _BUILD_CACHES
+_NESTED_SKIP = (_ROOT_SKIP - {"dist", "build", "out", "coverage", "target"}) | {"mutation-workers"}
 
 # The files whose worker is a copy of the project.
 _COPIED = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"})
@@ -72,6 +77,11 @@ PROBE = "worker_probe"
 # A type checker or a linter in the test command must not report the probe:
 # that would say nothing about which file the tests load.
 _BREAK = f"/* eslint-disable */\n// @ts-nocheck\n{PROBE};"
+
+_HIDDEN_PROBE = (
+    "Either the tests do not load the worker's copy, or something hides the error: a check that "
+    "runs before the tests, a test that catches it, or a test that reads only an exit code."
+)
 
 CONFIGS = (
     "deps.edn",
@@ -108,10 +118,29 @@ def worker_count(site_count: int, requested: int | None) -> int:
     return min(site_count, processors, limit)
 
 
+def _runs(root: Path) -> Path:
+    return root / "target" / "mutation-workers"
+
+
 def new_run_dir(root: Path) -> Path:
-    directory = root / "target" / "mutation-workers" / f"run-{uuid.uuid4()}"
+    directory = _runs(root) / f"run-{uuid.uuid4()}"
     directory.mkdir(parents=True)
     return directory
+
+
+def leftover_hint(root: Path, current: Path | None = None) -> str:
+    """Names the copies an interrupted run left, or is empty without any.
+
+    Jest and ``node --test`` find the tests in them from the original tree.
+    """
+
+    runs = _runs(root)
+    if all(run == current for run in runs.glob("run-*")):
+        return ""
+    return (
+        f"An earlier run left copies of the project in {runs}, and the test command may run "
+        "the tests in them. Delete that directory unless another run is using it."
+    )
 
 
 def symlink(link: Path, target: Path) -> None:
@@ -212,11 +241,10 @@ def _copies_project(relative: str) -> bool:
     return Path(relative).suffix in _COPIED
 
 
-def _left_out(relative: Path) -> bool:
-    """A path the copy skips, or reaches only through a linked directory."""
+def _tagged_target(entry: os.DirEntry) -> bool:
+    """Cargo's build output, not a source directory with the same name."""
 
-    first, *below = relative.parts
-    return first in SKIP_LINK | LINKED or not (_NESTED_SKIP | LINKED).isdisjoint(below)
+    return entry.name == "target" and os.path.exists(os.path.join(entry.path, "CACHEDIR.TAG"))
 
 
 @dataclass(frozen=True)
@@ -226,20 +254,28 @@ class _ProjectCopy:
     source: Path
 
     def directory(self, real: Path, destination: Path) -> None:
-        destination.mkdir()
-        skipped = SKIP_LINK if real == self.root else _NESTED_SKIP
+        skipped = _ROOT_SKIP if real == self.root else _NESTED_SKIP
         with os.scandir(real) as entries:
+            destination.mkdir()
             for entry in entries:
-                if entry.name not in skipped:
+                if entry.name not in skipped and not _tagged_target(entry):
                     self._entry(entry, destination / entry.name)
 
     def _entry(self, entry: os.DirEntry, destination: Path) -> None:
         # A mutant written through a link would land in the original tree.
-        if entry.name in LINKED and not self.source.is_relative_to(entry.path):
+        if entry.name == LINKED and not self.source.is_relative_to(entry.path):
             destination.symlink_to(os.path.realpath(entry))
         elif entry.is_symlink():
             destination.symlink_to(self._link_target(entry))
-        elif entry.is_dir():
+        else:
+            try:
+                self._copy(entry, destination)
+            except PermissionError:
+                # The tests cannot read it in the original tree either.
+                destination.symlink_to(entry.path)
+
+    def _copy(self, entry: os.DirEntry, destination: Path) -> None:
+        if entry.is_dir():
             self.directory(Path(entry), destination)
         elif entry.is_file():
             shutil.copy(entry, destination)
@@ -247,17 +283,14 @@ class _ProjectCopy:
     def _link_target(self, entry: os.DirEntry) -> Path:
         """Where the worker's version of a project link points.
 
-        A target the worker has a copy of is reached inside the worker. Anything
-        else, outside the project or left out of the worker, stays where it is.
+        A target in the project is reached inside the worker, even when the copy
+        leaves it out: a build there must not be hidden by the original's output.
         """
 
         target = Path(os.path.realpath(entry))
         if not target.is_relative_to(self.root):
             return target
-        relative = target.relative_to(self.root)
-        if relative.parts and _left_out(relative):
-            return target
-        return self.worker / relative
+        return self.worker / target.relative_to(self.root)
 
 
 def _copy_project(worker: Path, root: Path, relative: str, original: bytes) -> None:
@@ -312,6 +345,7 @@ class WorkerFailure:
 
     reason: str
     output: str
+    hint: str = ""
 
 
 def mapped_cwd(worker: Path, root: Path, cwd: Path) -> Path:
@@ -461,7 +495,7 @@ def _tests(count: int | None) -> str:
 
 
 def _unmutated_failure(
-    result: CommandResult, file_key: str, copied: bool, baseline_tests: int | None
+    result: CommandResult, file_key: str, copied: bool, baseline_tests: int | None, leftover: str
 ) -> WorkerFailure | None:
     if result.code != 0:
         return WorkerFailure(f"Worker build failed for {file_key} before any mutation", result.output)
@@ -473,6 +507,7 @@ def _unmutated_failure(
             f"The unmutated worker copy of {file_key} ran {_tests(count)}, "
             f"but the baseline ran {_tests(baseline_tests)}",
             result.output,
+            leftover,
         )
     print(
         f"{file_key}: the unmutated worker copy passed, {_tests(count)} "
@@ -484,16 +519,21 @@ def _unmutated_failure(
 
 def _outcome(result: CommandResult) -> str:
     if result.timed_out:
-        return f"ran for {result.seconds:.0f} s without naming it"
-    return "passed" if result.code == 0 else "failed without naming it"
+        return f"ran for {result.seconds:.0f} s without showing {PROBE}"
+    if result.code != 0:
+        return f"failed without showing {PROBE}"
+    if PROBE in result.output:
+        return f"passed although it showed {PROBE}"
+    return f"passed without showing {PROBE}"
 
 
 def _broken_failure(result: CommandResult, file_key: str) -> WorkerFailure | None:
     if result.code == 0 or PROBE not in result.output:
         return WorkerFailure(
-            f"The tests do not load the worker's copy of {file_key}; "
-            f"with {PROBE} in front of it they {_outcome(result)}",
+            f"With {PROBE} in front of the worker's copy of {file_key}, "
+            f"the test command {_outcome(result)}",
             result.output,
+            _HIDDEN_PROBE,
         )
     print(f"{file_key}: the broken worker copy failed on {PROBE}.", file=sys.stderr)
     return None
@@ -521,7 +561,11 @@ def _control_failure(
     directory = mapped_cwd(worker, root, cwd)
     copied = _copies_project(relative)
     failure = _unmutated_failure(
-        runner.run(command, directory, None), file_key, copied, baseline_tests
+        runner.run(command, directory, None),
+        file_key,
+        copied,
+        baseline_tests,
+        leftover_hint(root, worker.parent),
     )
     if failure is not None or not copied:
         return failure

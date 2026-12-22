@@ -89,7 +89,12 @@ def test_tests_that_never_import_the_file_stop_the_run(tmp_path, capsys):
     code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node alone.mjs")
     captured = capsys.readouterr()
     assert code == 2
-    assert "The tests do not load the worker's copy of src/find.mjs" in captured.err
+    assert (
+        "With worker_probe in front of the worker's copy of src/find.mjs, the test command passed "
+        "without showing worker_probe: node alone.mjs\n"
+        "Either the tests do not load the worker's copy, or something hides the error: a check that "
+        "runs before the tests, a test that catches it, or a test that reads only an exit code.\n"
+    ) in captured.err
     assert "NOTHING-IMPORTED" in captured.err
     assert "KILLED" not in captured.out and "SURVIVED" not in captured.out
     assert not (tmp_path / ".metrics").exists()
@@ -106,7 +111,7 @@ def test_a_broken_copy_that_fails_on_something_else_stops_the_run(tmp_path, caps
     code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node check.mjs")
     captured = capsys.readouterr()
     assert code == 2
-    assert "The tests do not load the worker's copy of src/find.mjs" in captured.err
+    assert "the test command failed without showing worker_probe: node" in captured.err
     assert "OTHER-REASON" in captured.err
     assert not (tmp_path / ".metrics").exists()
 
@@ -123,7 +128,7 @@ def test_a_checker_that_reads_the_file_does_not_count_as_the_tests_loading_it(tm
     )
     code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node check.mjs")
     assert code == 2
-    assert "with worker_probe in front of it they passed" in capsys.readouterr().err
+    assert "the test command passed without showing worker_probe" in capsys.readouterr().err
 
 
 def test_a_broken_copy_that_hangs_says_so(tmp_path, capsys):
@@ -137,7 +142,17 @@ def test_a_broken_copy_that_hangs_says_so(tmp_path, capsys):
         tmp_path, "src/find.mjs", "--test-command", "node check.mjs", "--timeout-factor", "1"
     )
     assert code == 2
-    assert "they ran for 2 s without naming it" in capsys.readouterr().err
+    assert "the test command ran for 2 s without showing worker_probe" in capsys.readouterr().err
+
+
+def test_a_broken_copy_that_names_the_probe_and_passes_says_so(tmp_path, capsys):
+    _need("node")
+    _write(tmp_path / "src" / "find.mjs", FIND)
+    _write(tmp_path / "check.mjs", "import('./src/find.mjs').catch((e) => console.log(e.message))\n")
+    code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node check.mjs")
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "the test command passed although it showed worker_probe: node" in captured.err
 
 
 def test_a_worker_that_runs_fewer_tests_than_the_baseline_stops_the_run(tmp_path, capsys):
@@ -158,7 +173,33 @@ def test_a_worker_that_runs_fewer_tests_than_the_baseline_stops_the_run(tmp_path
         "The unmutated worker copy of src/find.mjs ran 1 test, but the baseline ran 2 tests"
         in captured.err
     )
+    assert "earlier run" not in captured.err
     assert not (tmp_path / ".metrics").exists()
+
+
+@pytest.mark.parametrize(
+    ("leftover_test", "reason"),
+    [
+        ("test('left over', () => {})\n", "ran 1 test, but the baseline ran 2 tests"),
+        ("throw new Error('left over')\n", "Baseline failed for src/find.mjs"),
+    ],
+)
+def test_a_copy_left_by_an_interrupted_run_is_named(tmp_path, capsys, leftover_test, reason):
+    _need("node")
+    _write(tmp_path / "src" / "find.mjs", FIND)
+    test = "import test from 'node:test'\n"
+    _write(tmp_path / "find.test.mjs", test + "import './src/find.mjs'\ntest('found', () => {})\n")
+    run_dir = tmp_path / "target" / "mutation-workers" / "run-old"
+    _write(run_dir / "worker-0" / "find.test.mjs", test + leftover_test)
+    code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node --test")
+    captured = capsys.readouterr()
+    assert code == 2
+    assert reason in captured.err
+    assert (
+        f"An earlier run left copies of the project in {run_dir.parent}, and the test command "
+        "may run the tests in them. Delete that directory unless another run is using it."
+    ) in captured.err
+    assert (run_dir / "worker-0" / "find.test.mjs").is_file()
 
 
 def test_a_second_file_is_compared_with_the_same_baseline(tmp_path, capsys):
@@ -235,9 +276,12 @@ def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path, capsys
     script.chmod(0o755)
     for nested in ("packages/a/dist", "src/build"):
         _write(tmp_path / nested / "index.js", nested)
-    for skipped in ("dist", ".git", "packages/a/target"):
+    for skipped in ("dist", ".git", "packages/a/__pycache__"):
         _write(tmp_path / skipped / "file.txt")
-    for linked in ("node_modules", "packages/a/node_modules", ".next", "packages/a/.turbo"):
+    caches = (".next", "packages/a/.next", ".turbo", ".nx", "packages/a/.parcel-cache")
+    for cache in caches:
+        _write(tmp_path / cache / "file.txt")
+    for linked in ("node_modules", "packages/a/node_modules"):
         _write(tmp_path / linked / "file.txt", linked)
     worker = _worker(tmp_path, "src/find.ts")
     assert capsys.readouterr().err == ""
@@ -248,11 +292,69 @@ def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path, capsys
     assert os.access(worker / "scripts" / "check.sh", os.X_OK)
     for nested in ("packages/a/dist", "src/build"):
         assert (worker / nested / "index.js").resolve() == worker.resolve() / nested / "index.js"
-    for skipped in ("dist", ".git", "target", "packages/a/target"):
-        assert not (worker / skipped).exists()
-    for linked in ("node_modules", "packages/a/node_modules", ".next", "packages/a/.turbo"):
+    for skipped in ("dist", ".git", "target", "packages/a/__pycache__", *caches):
+        assert not os.path.lexists(worker / skipped)
+    for linked in ("node_modules", "packages/a/node_modules"):
         assert (worker / linked).is_symlink()
         assert (worker / linked).resolve() == (tmp_path / linked).resolve()
+
+
+def test_a_build_in_a_worker_stays_in_that_worker(tmp_path, capsys):
+    _need("node")
+    source = "export function add(a, b) {\n  return a + b\n}\nexport function sub(a, b) {\n  return a - b\n}\n"
+    _write(tmp_path / "src" / "sum.mjs", source)
+    _write(
+        tmp_path / "check.mjs",
+        "import { copyFileSync, mkdirSync } from 'node:fs'\n"
+        "mkdirSync('.next', { recursive: true })\n"
+        "copyFileSync('src/sum.mjs', '.next/sum.mjs')\n"
+        "await new Promise((done) => setTimeout(done, 100))\n"
+        "const { add, sub } = await import('./.next/sum.mjs')\n"
+        "if (add(2, 1) !== 3 || sub(2, 1) !== 1) process.exit(1)\n",
+    )
+    code = _mutate(tmp_path, "src/sum.mjs", "--test-command", "node check.mjs")
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert len(_site_lines(captured.out, "KILLED")) == 2
+    assert (tmp_path / ".next" / "sum.mjs").read_text(encoding="utf-8") == source
+
+
+def test_a_module_named_target_is_copied_and_build_output_is_not(tmp_path):
+    _write(tmp_path / "src" / "find.js", "exports.a = 1\n")
+    _write(tmp_path / "src" / "lib" / "target" / "index.js", "exports.b = 2\n")
+    _write(tmp_path / "crate" / "target" / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    _write(tmp_path / "packages" / "a" / "target" / "mutation-workers" / "run-old" / "x.js")
+    worker = _worker(tmp_path, "src/find.js")
+    module = worker / "src" / "lib" / "target" / "index.js"
+    assert module.read_text(encoding="utf-8") == "exports.b = 2\n"
+    assert not (worker / "target").exists()
+    assert (worker / "crate").is_dir()
+    assert not (worker / "crate" / "target").exists()
+    assert not (worker / "packages" / "a" / "target" / "mutation-workers").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_an_entry_that_cannot_be_read_is_linked(tmp_path):
+    _write(tmp_path / "src" / "find.js", "exports.a = 1\n")
+    volume = _write(tmp_path / "db" / "data" / "rows.bin").parent
+    secret = _write(tmp_path / "db" / "secret.key")
+    readable = _write(tmp_path / "db" / "init.sql", "select 1")
+    volume.chmod(0)
+    secret.chmod(0)
+    try:
+        worker = _worker(tmp_path, "src/find.js")
+        for closed in (volume, secret):
+            copied = worker / closed.relative_to(tmp_path)
+            assert copied.is_symlink()
+            assert copied.readlink() == closed.resolve()
+        assert not (worker / "db" / "init.sql").is_symlink()
+        assert (worker / "db" / "init.sql").read_bytes() == readable.read_bytes()
+        delete_tree(worker)
+        assert volume.exists() and secret.exists()
+    finally:
+        volume.chmod(0o755)
+        secret.chmod(0o644)
+    assert (volume / "rows.bin").exists()
 
 
 def test_a_project_link_points_inside_the_worker_and_an_outer_link_stays_out(tmp_path):
@@ -268,7 +370,8 @@ def test_a_project_link_points_inside_the_worker_and_an_outer_link_stays_out(tmp
     for name in ("same", "absolute"):
         assert (worker / name).resolve() == worker.resolve() / "src"
     assert (worker / "outer.txt").resolve() == outside.resolve()
-    assert (worker / "built.js").resolve() == (root / "dist" / "built.js").resolve()
+    # The worker builds its own dist, and this link must not show the original's.
+    assert (worker / "built.js").resolve() == worker.resolve() / "dist" / "built.js"
     delete_tree(worker)
     assert outside.read_text(encoding="utf-8") == "outside"
     assert (root / "src" / "find.ts").is_file()
@@ -287,10 +390,9 @@ def test_a_worker_ignores_a_socket_and_writes_a_read_only_source(tmp_path, monke
     assert source.read_text(encoding="utf-8") == "export const a = 1\n"
 
 
-@pytest.mark.parametrize("relative", [".next/server/page.js", ".idea/deep/page.js"])
-def test_a_source_in_a_cache_directory_is_still_a_private_copy(tmp_path, relative):
+@pytest.mark.parametrize("relative", [".next/server/page.js", "node_modules/pkg/page.js"])
+def test_a_source_in_a_cache_or_a_package_is_still_a_private_copy(tmp_path, relative):
     source = _write(tmp_path / relative, "original")
-    _write(tmp_path / ".next" / "node_modules" / "file.txt")
     worker = _worker(tmp_path, relative)
     (worker / relative).write_text("changed", encoding="utf-8")
     assert source.read_text(encoding="utf-8") == "original"
