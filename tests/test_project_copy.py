@@ -227,7 +227,7 @@ def test_a_verbose_run_prints_the_copy_time_of_each_worker(tmp_path, capsys):
     assert "Copied the project" not in capsys.readouterr().err
 
 
-def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path):
+def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path, capsys):
     _write(tmp_path / "src" / "find.ts", "export const a = 1\n")
     _write(tmp_path / "src" / "deep" / "other.ts", "export const b = 2\n")
     _write(tmp_path / "vitest.config.ts", "export default {}\n")
@@ -240,6 +240,7 @@ def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path):
     for linked in ("node_modules", "packages/a/node_modules", ".next", "packages/a/.turbo"):
         _write(tmp_path / linked / "file.txt", linked)
     worker = _worker(tmp_path, "src/find.ts")
+    assert capsys.readouterr().err == ""
     for relative in ("src/find.ts", "src/deep/other.ts", "vitest.config.ts", "scripts/check.sh"):
         copied = worker / relative
         assert copied.read_bytes() == (tmp_path / relative).read_bytes()
