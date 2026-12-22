@@ -18,6 +18,7 @@ from mutator.cli import run
 from mutator.workers import create_workers, delete_tree, new_run_dir
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+FIND = "export function found(n) {\n  return n > 0\n}\n"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "vitest-alias"
 
 
@@ -83,7 +84,7 @@ def test_vitest_with_a_setup_file_and_an_alias_scores_each_mutant(vitest_project
 
 def test_tests_that_never_import_the_file_stop_the_run(tmp_path, capsys):
     _need("node")
-    source = _write(tmp_path / "src" / "find.mjs", "export const found = 1 > 0\n")
+    source = _write(tmp_path / "src" / "find.mjs", FIND)
     _write(tmp_path / "alone.mjs", "console.log('NOTHING-IMPORTED')\n")
     code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node alone.mjs")
     captured = capsys.readouterr()
@@ -92,12 +93,12 @@ def test_tests_that_never_import_the_file_stop_the_run(tmp_path, capsys):
     assert "NOTHING-IMPORTED" in captured.err
     assert "KILLED" not in captured.out and "SURVIVED" not in captured.out
     assert not (tmp_path / ".metrics").exists()
-    assert source.read_text(encoding="utf-8") == "export const found = 1 > 0\n"
+    assert source.read_text(encoding="utf-8") == FIND
 
 
 def test_a_broken_copy_that_fails_on_something_else_stops_the_run(tmp_path, capsys):
     _need("node")
-    _write(tmp_path / "src" / "find.mjs", "export const found = 1 > 0\n")
+    _write(tmp_path / "src" / "find.mjs", FIND)
     _write(
         tmp_path / "check.mjs",
         "import('./src/find.mjs').catch(() => { console.log('OTHER-REASON'); process.exit(1) })\n",
@@ -110,9 +111,38 @@ def test_a_broken_copy_that_fails_on_something_else_stops_the_run(tmp_path, caps
     assert not (tmp_path / ".metrics").exists()
 
 
+def test_a_checker_that_reads_the_file_does_not_count_as_the_tests_loading_it(tmp_path, capsys):
+    _need("node")
+    _write(tmp_path / "src" / "find.mjs", FIND)
+    _write(
+        tmp_path / "check.mjs",
+        "import { readFileSync } from 'node:fs'\n"
+        "const text = readFileSync('src/find.mjs', 'utf8')\n"
+        "const quiet = /^\\/\\* eslint-disable \\*\\/\\n\\/\\/ @ts-nocheck\\n/.test(text)\n"
+        "if (text.includes('worker_probe') && !quiet) { console.log('worker_probe'); process.exit(1) }\n",
+    )
+    code = _mutate(tmp_path, "src/find.mjs", "--test-command", "node check.mjs")
+    assert code == 2
+    assert "with worker_probe in front of it they passed" in capsys.readouterr().err
+
+
+def test_a_broken_copy_that_hangs_says_so(tmp_path, capsys):
+    _need("node")
+    _write(tmp_path / "src" / "find.mjs", FIND)
+    _write(
+        tmp_path / "check.mjs",
+        "import('./src/find.mjs').catch(() => setInterval(() => {}, 1000))\n",
+    )
+    code = _mutate(
+        tmp_path, "src/find.mjs", "--test-command", "node check.mjs", "--timeout-factor", "1"
+    )
+    assert code == 2
+    assert "they ran for 2 s without naming it" in capsys.readouterr().err
+
+
 def test_a_worker_that_runs_fewer_tests_than_the_baseline_stops_the_run(tmp_path, capsys):
     _need("node")
-    _write(tmp_path / "src" / "find.mjs", "export const found = 1 > 0\n")
+    _write(tmp_path / "src" / "find.mjs", FIND)
     # The worker leaves build output behind, and here a test hides in it.
     _write(tmp_path / "build" / "extra.txt")
     _write(
@@ -131,13 +161,33 @@ def test_a_worker_that_runs_fewer_tests_than_the_baseline_stops_the_run(tmp_path
     assert not (tmp_path / ".metrics").exists()
 
 
+def test_a_second_file_is_compared_with_the_same_baseline(tmp_path, capsys):
+    _need("node")
+    for name in ("one", "two"):
+        _write(tmp_path / "src" / f"{name}.mjs", FIND)
+    _write(
+        tmp_path / "check.mjs",
+        "import './src/one.mjs'\nimport './src/two.mjs'\nconsole.log('Tests  4 passed (4)')\n",
+    )
+    code = run(
+        ["--no-coverage", "--root", str(tmp_path), "--test-command", "node check.mjs", str(tmp_path / "src")]
+    )
+    captured = capsys.readouterr()
+    assert code == 3, captured.err
+    for name in ("one", "two"):
+        assert (
+            f"src/{name}.mjs: the unmutated worker copy passed, 4 tests (baseline: 4 tests)."
+            in captured.err
+        )
+
+
 def test_a_script_with_a_shebang_is_broken_after_that_line(tmp_path, capsys):
     _need("node")
-    _write(tmp_path / "src" / "cli.mjs", "#!/usr/bin/env node\nif (!(2 > 1)) process.exit(1)\n")
+    _write(tmp_path / "src" / "cli.mjs", "#!/usr/bin/env node\nfunction big(n) {\n  return n > 1\n}\nif (!big(2)) process.exit(1)\n")
     code = _mutate(tmp_path, "src/cli.mjs", "--test-command", "node src/cli.mjs")
     captured = capsys.readouterr()
     assert code in (0, 3), captured.err
-    assert "src/cli.mjs: the unmutated worker copy passed, test count not reported." in captured.err
+    assert "src/cli.mjs: the unmutated worker copy passed, test count not reported" in captured.err
     assert "src/cli.mjs: the broken worker copy failed on worker_probe." in captured.err
 
 
@@ -150,7 +200,7 @@ def test_a_workspace_with_packages_at_two_depths_runs(tmp_path, capsys):
     _write(package / "node_modules" / "local" / "index.js", "module.exports = 5\n")
     _write(
         package / "src" / "add.js",
-        "const base = require('shared')\nexports.add = (a) => base + a\n",
+        "const base = require('shared')\nfunction add(a) {\n  return base + a\n}\nexports.add = add\n",
     )
     _write(
         package / "check.js",
@@ -165,7 +215,7 @@ def test_a_workspace_with_packages_at_two_depths_runs(tmp_path, capsys):
 
 def test_a_verbose_run_prints_the_copy_time_of_each_worker(tmp_path, capsys):
     _need("node")
-    _write(tmp_path / "find.mjs", "if (!(2 > 1 && 3 > 1)) process.exit(1)\n")
+    _write(tmp_path / "find.mjs", "function both(n) {\n  return n > 1 && n > 0\n}\nif (!both(2)) process.exit(1)\n")
     _mutate(tmp_path, "find.mjs", "--test-command", "node find.mjs", "--verbose")
     lines = _site_lines(capsys.readouterr().err, "Copied the project into worker-")
     assert [line.split(" in ")[0] for line in lines] == [
@@ -181,7 +231,9 @@ def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path):
     _write(tmp_path / "vitest.config.ts", "export default {}\n")
     script = _write(tmp_path / "scripts" / "check.sh", "#!/bin/sh\n")
     script.chmod(0o755)
-    for skipped in ("dist", ".git", "packages/a/coverage"):
+    for nested in ("packages/a/dist", "src/build"):
+        _write(tmp_path / nested / "index.js", nested)
+    for skipped in ("dist", ".git", "packages/a/target"):
         _write(tmp_path / skipped / "file.txt")
     for linked in ("node_modules", "packages/a/node_modules", ".next", "packages/a/.turbo"):
         _write(tmp_path / linked / "file.txt", linked)
@@ -191,7 +243,9 @@ def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path):
         assert copied.read_bytes() == (tmp_path / relative).read_bytes()
         assert copied.resolve() == worker.resolve() / relative
     assert os.access(worker / "scripts" / "check.sh", os.X_OK)
-    for skipped in ("dist", ".git", "target", "packages/a/coverage"):
+    for nested in ("packages/a/dist", "src/build"):
+        assert (worker / nested / "index.js").resolve() == worker.resolve() / nested / "index.js"
+    for skipped in ("dist", ".git", "target", "packages/a/target"):
         assert not (worker / skipped).exists()
     for linked in ("node_modules", "packages/a/node_modules", ".next", "packages/a/.turbo"):
         assert (worker / linked).is_symlink()
@@ -219,12 +273,13 @@ def test_a_project_link_points_inside_the_worker_and_an_outer_link_stays_out(tmp
 
 def test_a_worker_ignores_a_socket_and_writes_a_read_only_source(tmp_path, monkeypatch):
     source = _write(tmp_path / "find.ts", "export const a = 1\n")
-    source.chmod(0o444)
+    source.chmod(0o555)
     monkeypatch.chdir(tmp_path)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind("dev.sock")
         worker = _worker(tmp_path, "find.ts")
     assert not (worker / "dev.sock").exists()
+    assert os.access(worker / "find.ts", os.X_OK)
     (worker / "find.ts").write_text("changed\n", encoding="utf-8")
     assert source.read_text(encoding="utf-8") == "export const a = 1\n"
 

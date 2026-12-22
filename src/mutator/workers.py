@@ -1,18 +1,21 @@
-"""Run mutants in symlink overlays, the way clj-mutate runs its workers.
+"""Run mutants in private workers, the way clj-mutate runs its own.
 
-Each worker is a directory under target/mutation-workers. Project files are
-linked in. An Xcode project, workspace, or asset catalog is copied instead.
-xcodebuild realpaths a project symlink and would compile the original tree.
-actool does not follow a symlinked catalog, so a mutant that still compiles
-is reported killed. The file under test is a private copy, so workers can
-mutate it at the same time without touching the original tree. The overlay
+Each worker is a directory under target/mutation-workers. A JavaScript or
+TypeScript worker is a copy of the project: Node and Vite resolve a module by
+its real path, so a link would lead them back to the original tree. For every
+other language, project files are linked in. An Xcode project, workspace, or
+asset catalog is copied instead. xcodebuild realpaths a project symlink and
+would compile the original tree. actool does not follow a symlinked catalog,
+so a mutant that still compiles is reported killed. The file under test is a private copy, so workers can
+mutate it at the same time without touching the original tree. The worker
 is removed when the file's mutants finish.
 """
 
 from __future__ import annotations
 
 import os
-import re
+import shutil
+import stat
 import sys
 import time
 import uuid
@@ -23,7 +26,7 @@ from queue import Empty, Queue
 from threading import Lock
 
 from mutator.model import Site
-from mutator.runner import Command
+from mutator.runner import Command, CommandResult, test_count
 from mutator.sites import apply_site
 
 # Build output and the worker tree itself must not be shared. A link to
@@ -52,6 +55,23 @@ SKIP_LINK = frozenset(
         "DerivedData",
     }
 )
+
+# Too large to copy, and nothing in them is a mutated source.
+LINKED = frozenset({"node_modules", ".next", ".turbo", ".nx", ".parcel-cache"})
+
+# Build output at the root. Below it, a package's ``dist`` or a module named
+# ``build`` can be what a test imports, so a copied project keeps those.
+_NESTED_SKIP = SKIP_LINK - {"dist", "build", "out", "coverage"}
+
+# The files whose worker is a copy of the project.
+_COPIED = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"})
+
+# A name no project defines. A run that loads the broken copy reports it.
+PROBE = "worker_probe"
+
+# A type checker or a linter in the test command must not report the probe:
+# that would say nothing about which file the tests load.
+_BREAK = f"/* eslint-disable */\n// @ts-nocheck\n{PROBE};"
 
 CONFIGS = (
     "deps.edn",
@@ -188,128 +208,68 @@ def _link_children(worker_dir: Path, real_dir: Path, skip: set[str]) -> None:
         symlink(destination, child)
 
 
-# Node, and Vite in front of it, resolve a relative import from the real path
-# of the module. A symlinked test therefore loads the original source.
-_SPECIFIER = re.compile(
-    r"""(?:from|import|require)\s*\(?\s*['"](\.[^'"]+)['"]""",
-)
-_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+def _copies_project(relative: str) -> bool:
+    return Path(relative).suffix in _COPIED
 
 
-def _specifiers(text: str) -> list[str]:
-    found = []
-    for match in _SPECIFIER.finditer(text):
-        specifier = match.group(1).split("?", 1)[0].split("#", 1)[0]
-        if specifier.startswith("."):
-            found.append(specifier)
-    return found
+def _left_out(relative: Path) -> bool:
+    """A path the copy skips, or reaches only through a linked directory."""
+
+    first, *below = relative.parts
+    return first in SKIP_LINK | LINKED or not (_NESTED_SKIP | LINKED).isdisjoint(below)
 
 
-def _stem(base: Path) -> Path:
-    if base.suffix in _EXTENSIONS:
-        return Path(str(base)[: -len(base.suffix)])
-    return base
+def _link_target(entry: Path, worker: Path, root: Path) -> Path:
+    """Where the worker's version of a project link points.
 
-
-def _candidates(directory: Path, specifier: str) -> list[Path]:
-    base = directory / specifier
-    stem = _stem(base)
-    names = [base]
-    for ext in _EXTENSIONS:
-        names.append(Path(str(stem) + ext))
-    for ext in _EXTENSIONS:
-        names.append(stem / f"index{ext}")
-    return names
-
-
-def _inside(root: Path, path: Path) -> Path | None:
-    try:
-        relative = path.resolve().relative_to(root.resolve())
-    except ValueError:
-        return None
-    return root / relative
-
-
-def _imported_files(importer: Path, root: Path) -> set[Path]:
-    try:
-        text = importer.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return set()
-    found = set()
-    for specifier in _specifiers(text):
-        for candidate in _candidates(importer.parent, specifier):
-            local = _inside(root, candidate)
-            if local is not None and local.is_file():
-                found.add(local.resolve())
-    return found
-
-
-def _keep_dir(name: str) -> bool:
-    return name not in SKIP_LINK and name != "node_modules"
-
-
-def _source_files(root: Path):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if _keep_dir(name)]
-        for name in filenames:
-            if Path(name).suffix in _EXTENSIONS:
-                yield Path(dirpath) / name
-
-
-def importers_of(root: Path, relative: str) -> set[str]:
-    """Modules that reach ``relative`` through a relative import.
-
-    Those modules have to be real files in the worker. A symlink would send
-    Node back to the original tree.
+    A target the worker has a copy of is reached inside the worker. Anything
+    else, outside the project or left out of the worker, stays where it is.
     """
 
-    target = (root / relative).resolve()
-    reverse: dict[Path, set[Path]] = {}
-    for source in _source_files(root):
-        for imported in _imported_files(source, root):
-            reverse.setdefault(imported, set()).add(source.resolve())
-    found: set[Path] = set()
-    pending = [target]
-    while pending:
-        current = pending.pop()
-        for importer in reverse.get(current, ()):
-            if importer in found or importer == target:
-                continue
-            found.add(importer)
-            pending.append(importer)
-    root_resolved = root.resolve()
-    return {path.relative_to(root_resolved).as_posix() for path in found}
+    target = Path(os.path.realpath(entry))
+    if not target.is_relative_to(root):
+        return target
+    relative = target.relative_to(root)
+    if relative.parts and _left_out(relative):
+        return target
+    return worker / relative
 
 
-def _expand_directory(link: Path, real_dir: Path) -> None:
-    """Replace a linked directory so a copied module is not written through it."""
-
-    if not real_dir.is_dir():
-        return
-    link.unlink()
-    link.mkdir()
-    for child in real_dir.iterdir():
-        if child.name in SKIP_LINK:
-            continue
-        symlink(link / child.name, child)
+def _copy_entry(entry: os.DirEntry, destination: Path, worker: Path, root: Path) -> None:
+    if entry.name in LINKED:
+        destination.symlink_to(os.path.realpath(entry))
+    elif entry.is_symlink():
+        destination.symlink_to(_link_target(Path(entry), worker, root))
+    elif entry.is_dir():
+        _copy_directory(Path(entry), destination, worker, root)
+    elif entry.is_file():
+        shutil.copy(entry, destination)
 
 
-def _copy_importer(worker: Path, root: Path, relative: str) -> None:
-    real = root
-    current = worker
-    for segment in relative.split("/")[:-1]:
-        real = real / segment
-        current = current / segment
-        if current.is_symlink():
-            _expand_directory(current, real)
-        elif not current.exists():
-            current.mkdir()
-    destination = worker / relative
-    if destination.is_symlink():
-        destination.unlink()
-    elif destination.exists():
-        return
-    destination.write_bytes((root / relative).read_bytes())
+def _copy_directory(directory: Path, destination: Path, worker: Path, root: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    skipped = SKIP_LINK if directory == root else _NESTED_SKIP
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name not in skipped:
+                _copy_entry(entry, destination / entry.name, worker, root)
+
+
+def _copy_project(worker: Path, root: Path, relative: str, original: bytes) -> None:
+    _copy_directory(root, worker, worker, root)
+    source = worker / relative
+    source.parent.mkdir(parents=True, exist_ok=True)
+    if source.exists():
+        # The copy keeps the mode, and a read-only source still has to be mutated.
+        source.chmod(source.stat().st_mode | stat.S_IWUSR)
+    source.write_bytes(original)
+
+
+def _link_project(worker: Path, root: Path, relative: str, original: bytes) -> None:
+    worker.mkdir(parents=True, exist_ok=True)
+    _copy_configs(worker, root, relative)
+    _link_children(worker, root, {relative.split("/", 1)[0]})
+    _overlay(worker, root, relative, original)
 
 
 def _overlay(worker: Path, root: Path, relative: str, original: bytes) -> None:
@@ -325,27 +285,27 @@ def _overlay(worker: Path, root: Path, relative: str, original: bytes) -> None:
 
 
 def create_workers(
-    base: Path, root: Path, relative: str, original: bytes, count: int
+    base: Path, root: Path, relative: str, original: bytes, count: int, verbose: bool = False
 ) -> list[Path]:
+    root = root.resolve()
+    fill = _copy_project if _copies_project(relative) else _link_project
     created = []
-    first = relative.split("/", 1)[0]
-    importers = importers_of(root, relative)
     for index in range(count):
         worker = base / f"worker-{index}"
-        worker.mkdir(parents=True, exist_ok=True)
-        _copy_configs(worker, root, relative)
-        _link_children(worker, root, {first})
-        _overlay(worker, root, relative, original)
-        for importer in importers:
-            _copy_importer(worker, root, importer)
+        started = time.monotonic()
+        fill(worker, root, relative, original)
+        if verbose and fill is _copy_project:
+            seconds = time.monotonic() - started
+            print(f"Copied the project into {worker.name} in {seconds:.2f} s", file=sys.stderr)
         created.append(worker)
     return created
 
 
 @dataclass(frozen=True)
-class WorkerBuildFailure:
-    """The unmutated worker could not run the tests. This is not a kill."""
+class WorkerFailure:
+    """The worker cannot tell a mutant from the original. Nothing is scored."""
 
+    reason: str
     output: str
 
 
@@ -355,6 +315,16 @@ def mapped_cwd(worker: Path, root: Path, cwd: Path) -> Path:
     except ValueError:
         return worker
     return (worker / relative).resolve()
+
+
+def _run_changed(source: Path, changed: str, original: bytes, run) -> CommandResult:
+    """Run the tests on ``changed``, then put the worker's copy back."""
+
+    source.write_text(changed, encoding="utf-8")
+    try:
+        return run()
+    finally:
+        source.write_bytes(original)
 
 
 def _execute(
@@ -376,13 +346,13 @@ def _execute(
             file=sys.stderr,
         )
         return "survived"
-    destination = directory / relative
     mutated = apply_site(original.decode("utf-8"), site.start, site.end, site.mutant)
-    destination.write_text(mutated, encoding="utf-8")
-    try:
-        result = runner.run(command, mapped_cwd(directory, root, cwd), timeout)
-    finally:
-        destination.write_bytes(original)
+    result = _run_changed(
+        directory / relative,
+        mutated,
+        original,
+        lambda: runner.run(command, mapped_cwd(directory, root, cwd), timeout),
+    )
     if result.timed_out or result.code != 0:
         return "killed"
     return "survived"
@@ -470,15 +440,93 @@ def _run_all(
             future.result()
 
 
-def _probe_worker(
-    directory: Path, root: Path, runner, command: Command, cwd: Path
-) -> WorkerBuildFailure | None:
-    """Run the tests on the unmutated overlay. ``None`` means they passed."""
+def _broken(source: str) -> str:
+    """``source`` with an undefined name in front of its first statement."""
 
-    result = runner.run(command, mapped_cwd(directory, root, cwd), None)
-    if result.code == 0:
+    if source.startswith("#!"):
+        shebang, newline, rest = source.partition("\n")
+        return f"{shebang}{newline}{_BREAK}{rest}"
+    return _BREAK + source
+
+
+def _tests(count: int | None) -> str:
+    if count is None:
+        return "test count not reported"
+    return f"{count} test" if count == 1 else f"{count} tests"
+
+
+def _unmutated_failure(
+    result: CommandResult, file_key: str, copied: bool, baseline_tests: int | None
+) -> WorkerFailure | None:
+    if result.code != 0:
+        return WorkerFailure(f"Worker build failed for {file_key} before any mutation", result.output)
+    if not copied:
         return None
-    return WorkerBuildFailure(result.output)
+    count = test_count(result.output)
+    if None not in (count, baseline_tests) and count != baseline_tests:
+        return WorkerFailure(
+            f"The unmutated worker copy of {file_key} ran {_tests(count)}, "
+            f"but the baseline ran {_tests(baseline_tests)}",
+            result.output,
+        )
+    print(
+        f"{file_key}: the unmutated worker copy passed, {_tests(count)} "
+        f"(baseline: {_tests(baseline_tests)}).",
+        file=sys.stderr,
+    )
+    return None
+
+
+def _outcome(result: CommandResult) -> str:
+    if result.timed_out:
+        return f"ran for {result.seconds:.0f} s without naming it"
+    return "passed" if result.code == 0 else "failed without naming it"
+
+
+def _broken_failure(result: CommandResult, file_key: str) -> WorkerFailure | None:
+    if result.code == 0 or PROBE not in result.output:
+        return WorkerFailure(
+            f"The tests do not load the worker's copy of {file_key}; "
+            f"with {PROBE} in front of it they {_outcome(result)}",
+            result.output,
+        )
+    print(f"{file_key}: the broken worker copy failed on {PROBE}.", file=sys.stderr)
+    return None
+
+
+def _control_failure(
+    worker: Path,
+    root: Path,
+    relative: str,
+    original: bytes,
+    runner,
+    command: Command,
+    cwd: Path,
+    timeout: float,
+    file_key: str,
+    baseline_tests: int | None,
+) -> WorkerFailure | None:
+    """Run the tests on the unmutated worker, then on a copy that cannot load.
+
+    The first has to pass, or every mutant would count as killed. The second
+    has to fail on the probe, or every mutant would survive. It is a
+    JavaScript statement, so only a copied project gets it.
+    """
+
+    directory = mapped_cwd(worker, root, cwd)
+    copied = _copies_project(relative)
+    failure = _unmutated_failure(
+        runner.run(command, directory, None), file_key, copied, baseline_tests
+    )
+    if failure is not None or not copied:
+        return failure
+    result = _run_changed(
+        worker / relative,
+        _broken(original.decode("utf-8")),
+        original,
+        lambda: runner.run(command, directory, timeout),
+    )
+    return _broken_failure(result, file_key)
 
 
 def run_mutants(
@@ -493,23 +541,40 @@ def run_mutants(
     timeout: float,
     file_key: str,
     outcomes: dict[str, str],
-) -> WorkerBuildFailure | None:
-    """Mutate ``sites`` in parallel overlays of ``root``. The source stays put.
+    baseline_tests: int | None = None,
+) -> WorkerFailure | None:
+    """Mutate ``sites`` in parallel workers of ``root``. The source stays put.
 
-    The unmutated overlay runs once before any mutant. A failure there is
-    returned, and nothing is recorded as killed.
+    The controls run once in the first worker before any mutant. A failure
+    there is returned, and no mutant is recorded.
     """
 
     if not sites:
         return None
     base = new_run_dir(root)
-    failure: WorkerBuildFailure | None = None
+    failure: WorkerFailure | None = None
     try:
         relative = source.resolve().relative_to(root.resolve()).as_posix()
         directories = create_workers(
-            base, root, relative, original, worker_count(len(sites), max_workers)
+            base,
+            root,
+            relative,
+            original,
+            worker_count(len(sites), max_workers),
+            runner.verbose,
         )
-        failure = _probe_worker(directories[0], root, runner, command, cwd)
+        failure = _control_failure(
+            directories[0],
+            root,
+            relative,
+            original,
+            runner,
+            command,
+            cwd,
+            timeout,
+            file_key,
+            baseline_tests,
+        )
         if failure is None:
             _run_all(
                 directories,

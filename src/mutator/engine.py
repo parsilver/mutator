@@ -10,8 +10,8 @@ from mutator.functions import form_digests, form_spans, sites_in_file
 from mutator.metrics import load_history, source_key, write_results
 from mutator.model import FormResult, RunResult, Site
 from mutator.report import format_scan
-from mutator.runner import Command, CommandRunner, display_command, test_plan
-from mutator.workers import WorkerBuildFailure, run_mutants
+from mutator.runner import Command, CommandRunner, display_command, test_count, test_plan
+from mutator.workers import WorkerFailure, run_mutants
 
 
 def restore_backups(root: Path) -> list[Path]:
@@ -208,22 +208,17 @@ def _remember_baseline(baselines, cache_key, runner, command: Command, cwd: Path
         return
     baseline = runner.run(command, cwd, None)
     if baseline.code != 0:
-        baselines[cache_key] = (False, baseline.seconds, _output_tail(baseline.output))
+        baselines[cache_key] = (False, baseline.seconds, _output_tail(baseline.output), None)
         return
-    baselines[cache_key] = (True, baseline.seconds, "")
+    baselines[cache_key] = (True, baseline.seconds, "", test_count(baseline.output))
 
 
 def _baseline_failure(file_key: str, command: Command, tail: str) -> RunResult:
     return _stopped(file_key, command, f"Baseline failed for {file_key}", tail)
 
 
-def _worker_failure(file_key: str, command: Command, failure: WorkerBuildFailure) -> RunResult:
-    return _stopped(
-        file_key,
-        command,
-        f"Worker build failed for {file_key} before any mutation",
-        _output_tail(failure.output),
-    )
+def _worker_failure(file_key: str, command: Command, failure: WorkerFailure) -> RunResult:
+    return _stopped(file_key, command, failure.reason, _output_tail(failure.output))
 
 
 def _apply_selected(
@@ -254,7 +249,7 @@ def _apply_selected(
     )
     cache_key = (_command_key(command), str(cwd))
     _remember_baseline(baselines, cache_key, runner, command, cwd)
-    ok, seconds, tail = baselines[cache_key]
+    ok, seconds, tail, tests = baselines[cache_key]
     if not ok:
         return _baseline_failure(file_key, command, tail)
     timeout = max(2.0, seconds * timeout_factor)
@@ -270,6 +265,7 @@ def _apply_selected(
         timeout,
         file_key,
         outcomes,
+        tests,
     )
     if failure is not None:
         return _worker_failure(file_key, command, failure)
@@ -303,7 +299,7 @@ def mutate_file(
     test_command: str | None,
     timeout_factor: float,
     mutation_warning: int,
-    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]],
+    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str, int | None]],
     max_workers: int | None = None,
     xcode_scheme: str | None = None,
     xcode_destination: str | None = None,

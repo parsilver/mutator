@@ -1,5 +1,8 @@
 import sys
 
+import pytest
+
+from mutator import runner
 from mutator.runner import CommandRunner, _clojure_command, _python_command, nearest
 from mutator.runner import test_plan as plan_command
 
@@ -153,3 +156,25 @@ def test_a_worker_overlay_is_imported_ahead_of_the_environment(tmp_path):
     result = CommandRunner().run(command, worker, 5)
     assert result.code == 0
     assert result.output.strip() == "worker"
+
+
+@pytest.mark.parametrize(
+    ("output", "count"),
+    [
+        ("      Tests  2 passed (2)\n", 2),
+        ("      Tests  1 failed | 4 passed | 1 skipped (6)\n", 4),
+        ("\x1b[2m      Tests \x1b[22m \x1b[32m3 passed\x1b[39m (3)\n", 3),
+        ("Tests:       1 skipped, 7 passed, 8 total\n", 7),
+        ("# tests 6\n# pass 5\n# fail 1\n", 5),
+        ("\u2139 pass 5\n", 5),
+        ("  9 passing (12ms)\n", 9),
+        (" 8 pass\n 0 fail\n", 8),
+        ("  3 passed (1.2s)\n", 3),
+        ("Tests  2 passed (2)\nTests  3 passed (3)\n", 5),
+        ("Tests  no tests\n", None),
+        ("Test Files  1 passed (1)\n", None),
+        ("ok\n", None),
+    ],
+)
+def test_the_passed_tests_are_read_from_each_runner_and_added(output, count):
+    assert runner.test_count(output) == count
