@@ -222,7 +222,9 @@ def test_a_verbose_run_prints_the_copy_time_of_each_worker(tmp_path, capsys):
         "Copied the project into worker-0",
         "Copied the project into worker-1",
     ]
-    assert all(line.endswith(" s") for line in lines)
+    assert all(0 <= float(line.split()[-2]) < 60 and line.endswith(" s") for line in lines)
+    _mutate(tmp_path, "find.mjs", "--test-command", "node find.mjs", "--mutate-all")
+    assert "Copied the project" not in capsys.readouterr().err
 
 
 def test_a_worker_copies_sources_and_leaves_build_output_behind(tmp_path):
@@ -282,6 +284,15 @@ def test_a_worker_ignores_a_socket_and_writes_a_read_only_source(tmp_path, monke
     assert os.access(worker / "find.ts", os.X_OK)
     (worker / "find.ts").write_text("changed\n", encoding="utf-8")
     assert source.read_text(encoding="utf-8") == "export const a = 1\n"
+
+
+@pytest.mark.parametrize("relative", [".next/server/page.js", ".idea/deep/page.js"])
+def test_a_source_in_a_cache_directory_is_still_a_private_copy(tmp_path, relative):
+    source = _write(tmp_path / relative, "original")
+    _write(tmp_path / ".next" / "node_modules" / "file.txt")
+    worker = _worker(tmp_path, relative)
+    (worker / relative).write_text("changed", encoding="utf-8")
+    assert source.read_text(encoding="utf-8") == "original"
 
 
 def test_the_language_pack_stays_below_the_release_without_download():

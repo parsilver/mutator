@@ -219,44 +219,49 @@ def _left_out(relative: Path) -> bool:
     return first in SKIP_LINK | LINKED or not (_NESTED_SKIP | LINKED).isdisjoint(below)
 
 
-def _link_target(entry: Path, worker: Path, root: Path) -> Path:
-    """Where the worker's version of a project link points.
+@dataclass(frozen=True)
+class _ProjectCopy:
+    worker: Path
+    root: Path
+    source: Path
 
-    A target the worker has a copy of is reached inside the worker. Anything
-    else, outside the project or left out of the worker, stays where it is.
-    """
+    def directory(self, real: Path, destination: Path) -> None:
+        destination.mkdir()
+        skipped = SKIP_LINK if real == self.root else _NESTED_SKIP
+        with os.scandir(real) as entries:
+            for entry in entries:
+                if entry.name not in skipped:
+                    self._entry(entry, destination / entry.name)
 
-    target = Path(os.path.realpath(entry))
-    if not target.is_relative_to(root):
-        return target
-    relative = target.relative_to(root)
-    if relative.parts and _left_out(relative):
-        return target
-    return worker / relative
+    def _entry(self, entry: os.DirEntry, destination: Path) -> None:
+        # A mutant written through a link would land in the original tree.
+        if entry.name in LINKED and not self.source.is_relative_to(entry.path):
+            destination.symlink_to(os.path.realpath(entry))
+        elif entry.is_symlink():
+            destination.symlink_to(self._link_target(entry))
+        elif entry.is_dir():
+            self.directory(Path(entry), destination)
+        elif entry.is_file():
+            shutil.copy(entry, destination)
 
+    def _link_target(self, entry: os.DirEntry) -> Path:
+        """Where the worker's version of a project link points.
 
-def _copy_entry(entry: os.DirEntry, destination: Path, worker: Path, root: Path) -> None:
-    if entry.name in LINKED:
-        destination.symlink_to(os.path.realpath(entry))
-    elif entry.is_symlink():
-        destination.symlink_to(_link_target(Path(entry), worker, root))
-    elif entry.is_dir():
-        _copy_directory(Path(entry), destination, worker, root)
-    elif entry.is_file():
-        shutil.copy(entry, destination)
+        A target the worker has a copy of is reached inside the worker. Anything
+        else, outside the project or left out of the worker, stays where it is.
+        """
 
-
-def _copy_directory(directory: Path, destination: Path, worker: Path, root: Path) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
-    skipped = SKIP_LINK if directory == root else _NESTED_SKIP
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if entry.name not in skipped:
-                _copy_entry(entry, destination / entry.name, worker, root)
+        target = Path(os.path.realpath(entry))
+        if not target.is_relative_to(self.root):
+            return target
+        relative = target.relative_to(self.root)
+        if relative.parts and _left_out(relative):
+            return target
+        return self.worker / relative
 
 
 def _copy_project(worker: Path, root: Path, relative: str, original: bytes) -> None:
-    _copy_directory(root, worker, worker, root)
+    _ProjectCopy(worker, root, root / relative).directory(root, worker)
     source = worker / relative
     source.parent.mkdir(parents=True, exist_ok=True)
     if source.exists():

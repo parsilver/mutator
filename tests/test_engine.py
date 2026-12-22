@@ -165,6 +165,7 @@ def test_a_failed_baseline_does_not_rewrite_metrics(tmp_path):
         baselines={},
     )
     assert result.baseline_failed
+    assert result.baseline_message.startswith("Baseline failed for src/demo.py")
     assert not snapshot_path(tmp_path, "demo").exists()
 
 
